@@ -11,7 +11,7 @@ Needs **Carvepath 0.3.0** or newer (its Tool › None choice) and SolidCraft 0.5
 
 ```toml
 [dependencies]
-carvepath-addon = { git = "https://github.com/CAMCarve/carvepath-addon", tag = "v0.3.0" }
+carvepath-addon = { git = "https://github.com/CAMCarve/carvepath-addon", tag = "v0.4.0" }
 ```
 
 Implement `Host` over your plugin's `commands::run`, then:

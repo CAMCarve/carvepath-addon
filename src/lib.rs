@@ -126,19 +126,21 @@ pub fn curve_picks(sketch_id: &Value, ids: &[String]) -> Value {
     json!(ids.iter().map(|id| json!({ "type": "external_sketch_curve", "sketch": sketch_id, "id": id })).collect::<Vec<_>>())
 }
 
-/// The add-on's toolpaths in the design's job (`ours`: every name it can make) that this run
-/// doesn't make again (`making`). Remade ones need no removing: Carvepath replaces a toolpath by
-/// name.
+/// The add-on's toolpaths in the design's job (`ours`: every name it can make) to remove before
+/// this run makes `making`, in cutting order: those it doesn't make again. Carvepath replaces a
+/// remade toolpath in its place and adds a new one last, so when that would leave this run's out of
+/// `making`'s order (a toolpath back after a run without it would land after the door's profile,
+/// say), all of them go, and are made again in order.
 pub fn stale(job: Option<&Value>, ours: &[&str], making: &[&str]) -> Vec<String> {
-    job.and_then(|j| j["toolpaths"].as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|t| t["name"].as_str())
-                .filter(|n| ours.contains(n) && !making.contains(n))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    let present: Vec<&str> = job
+        .and_then(|j| j["toolpaths"].as_array())
+        .map(|a| a.iter().filter_map(|t| t["name"].as_str()).filter(|n| ours.contains(n)).collect())
+        .unwrap_or_default();
+    let kept = present.iter().copied().filter(|n| making.contains(n));
+    let added = making.iter().copied().filter(|n| !present.contains(n));
+    let order: Vec<&str> = kept.chain(added).collect();
+    let all = order != making;
+    present.into_iter().filter(|n| all || !making.contains(n)).map(str::to_string).collect()
 }
 
 /// Carvepath, installed in `dir` (the full path of its folder in SolidCraft's plugins folder).
@@ -343,6 +345,19 @@ mod tests {
         let job = json!({"toolpaths": [{"name": "A"}, {"name": "B"}, {"name": "Someone else's"}]});
         assert_eq!(stale(Some(&job), &["A", "B"], &["A"]), vec!["B".to_string()]);
         assert!(stale(None, &["A"], &[]).is_empty());
+    }
+
+    #[test]
+    fn stale_is_every_one_of_ours_when_the_order_would_be_wrong() {
+        // B comes back after a run without it: Carvepath would add it after C.
+        let job = json!({"toolpaths": [{"name": "A"}, {"name": "C"}, {"name": "Mine"}]});
+        let ours = ["A", "B", "C"];
+        assert_eq!(stale(Some(&job), &ours, &["A", "B", "C"]), vec!["A".to_string(), "C".to_string()]);
+        // A new last one, or a dropped one, keeps the order.
+        assert!(stale(Some(&job), &ours, &["A", "C", "B"]).is_empty());
+        assert_eq!(stale(Some(&job), &ours, &["C"]), vec!["A".to_string()]);
+        // Kept in the wrong order.
+        assert_eq!(stale(Some(&job), &ours, &["C", "A"]).len(), 2);
     }
 
     #[test]
