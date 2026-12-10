@@ -11,7 +11,7 @@ Needs **Carvepath 0.3.0** or newer (its Tool › None choice) and SolidCraft 0.5
 
 ```toml
 [dependencies]
-carvepath-addon = { git = "https://github.com/CAMCarve/carvepath-addon", tag = "v0.1.0" }
+carvepath-addon = { git = "https://github.com/CAMCarve/carvepath-addon", tag = "v0.2.0" }
 ```
 
 Implement `Host` over your plugin's `commands::run`, then:
@@ -23,13 +23,14 @@ let requests = vec![Request::new("profile", "MY_Outlines", json!({
 }))];
 if let Some(w) = cp.remove_stale(&mut host, &OURS, &making)? { warnings.push(w) }
 match cp.approvals(&mut host, &requests)? {
-    Ok(approvals) => { /* draw the sketches, then */ cp.make(&mut host, &requests, &approvals, sketch_of)?; }
+    Ok(approvals) => { /* draw the sketches, then */ cp.make(&mut host, &requests, &approvals, |sketch| picks_for(sketch))?; }
     Err(warning) => warnings.push(warning),
 }
 ```
 
 Requests are written in mm and name no Tool Database tool. The crate converts them for an inch
-Job Setup and adds the picks.
+Job Setup. The add-on gives each sketch's picks: `picks` for closed shapes (profile, pocket,
+chamfer), `curve_picks` for lines (fluting, quick-engrave), by the ids the drawing commands return.
 
 ## What SolidCraft allows
 

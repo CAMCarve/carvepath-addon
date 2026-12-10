@@ -114,9 +114,16 @@ pub fn in_job_units(params: &mut Value, inches: bool) {
 }
 
 /// Every profile of sketch `sketch_id` (`count` of them, as `sketch.finish` reports), picked as
-/// Carvepath's forms take picks.
+/// Carvepath's forms take picks: for the forms that cut closed shapes (profile, pocket, chamfer).
 pub fn picks(sketch_id: &Value, count: usize) -> Value {
     json!((0..count).map(|i| json!({ "type": "profile", "sketch": sketch_id, "index": i })).collect::<Vec<_>>())
+}
+
+/// Sketch `sketch_id`'s curves `ids` (as the drawing commands' `created.curves` give them),
+/// picked as Carvepath's forms take picks: for the forms that cut lines (fluting,
+/// quick-engrave, drilling). Carvepath's forms take no sketch name, so lines are picked one by one.
+pub fn curve_picks(sketch_id: &Value, ids: &[String]) -> Value {
+    json!(ids.iter().map(|id| json!({ "type": "external_sketch_curve", "sketch": sketch_id, "id": id })).collect::<Vec<_>>())
 }
 
 /// The add-on's toolpaths in the design's job (`ours`: every name it can make) that this run
@@ -223,15 +230,15 @@ impl<'a> Carvepath<'a> {
         1 + requests.len()
     }
 
-    /// Make each request's toolpath in order over its sketch, whose id and profile count
-    /// `sketch` gives (None: skipped, as a sketch with nothing in it), with the hashes
-    /// [`Carvepath::approvals`] gave. Returns the toolpaths made.
+    /// Make each request's toolpath in order, with the picks `picks` gives for its sketch's name
+    /// ([`picks`] or [`curve_picks`]; None or none: skipped, as a sketch with nothing in it),
+    /// and the hashes [`Carvepath::approvals`] gave. Returns the toolpaths made.
     pub fn make<H: Host>(
         &self,
         host: &mut H,
         requests: &[Request],
         approvals: &[String],
-        sketch: impl Fn(&str) -> Option<(Value, usize)>,
+        picks: impl Fn(&str) -> Option<Value>,
     ) -> Result<Vec<String>, H::Error> {
         if host.calls() + Self::make_calls(requests) > CALL_BUDGET {
             return Err(host.over_budget(format!("the toolpaths need {} more host commands than this run has left", Self::make_calls(requests))));
@@ -239,10 +246,10 @@ impl<'a> Carvepath<'a> {
         let inches = self.job_in_inches(host)?;
         let mut made = vec![];
         for (r, approval) in requests.iter().zip(approvals) {
-            let Some((id, count)) = sketch(&r.sketch).filter(|(_, n)| *n > 0) else { continue };
+            let Some(picked) = picks(&r.sketch).filter(|p| p.as_array().is_some_and(|a| !a.is_empty())) else { continue };
             let mut params = r.params.clone();
             in_job_units(&mut params, inches);
-            params["profiles"] = picks(&id, count);
+            params["profiles"] = picked;
             self.run(host, r.entry, approval, params)?;
             made.push(r.name().to_string());
         }
@@ -364,9 +371,9 @@ mod tests {
         let approvals = vec!["P".to_string(), "R".to_string(), "P".to_string()];
         let made = cp
             .make(&mut h, &requests(), &approvals, |s| match s {
-                "A" => Some((json!(1), 2)),
-                "B" => Some((json!(2), 1)),
-                _ => Some((json!(3), 0)),
+                "A" => Some(picks(&json!(1), 2)),
+                "B" => Some(curve_picks(&json!(2), &["c1".to_string()])),
+                _ => Some(picks(&json!(3), 0)),
             })
             .unwrap_or_default();
         assert_eq!(made, vec!["Pocket".to_string(), "Profile".to_string()], "an empty sketch is skipped");
@@ -380,6 +387,7 @@ mod tests {
         assert!((runs[0]["params"]["depth"].as_f64().unwrap_or_default() - 0.5).abs() < 1e-12);
         assert_eq!(runs[0]["params"]["profiles"].as_array().map(Vec::len), Some(2));
         assert_eq!(runs[1]["params"]["tool"], NO_TOOL);
+        assert_eq!(runs[1]["params"]["profiles"], json!([{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}]));
     }
 
     #[test]
@@ -415,7 +423,7 @@ mod tests {
             }
         }
         let mut h = Spent(installed());
-        let r = Carvepath::new("/p").make(&mut h, &requests(), &["P".into(), "R".into(), "P".into()], |_| Some((json!(1), 1)));
+        let r = Carvepath::new("/p").make(&mut h, &requests(), &["P".into(), "R".into(), "P".into()], |_| Some(picks(&json!(1), 1)));
         assert!(r.is_err());
         assert!(h.0.asked.is_empty(), "nothing run");
     }
