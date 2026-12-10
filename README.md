@@ -11,7 +11,7 @@ Needs **Carvepath 0.3.0** or newer (its Tool › None choice) and SolidCraft 0.5
 
 ```toml
 [dependencies]
-carvepath-addon = { git = "https://github.com/CAMCarve/carvepath-addon", tag = "v0.2.0" }
+carvepath-addon = { git = "https://github.com/CAMCarve/carvepath-addon", tag = "v0.3.0" }
 ```
 
 Implement `Host` over your plugin's `commands::run`, then:
@@ -23,7 +23,7 @@ let requests = vec![Request::new("profile", "MY_Outlines", json!({
 }))];
 if let Some(w) = cp.remove_stale(&mut host, &OURS, &making)? { warnings.push(w) }
 match cp.approvals(&mut host, &requests)? {
-    Ok(approvals) => { /* draw the sketches, then */ cp.make(&mut host, &requests, &approvals, |sketch| picks_for(sketch))?; }
+    Ok(approvals) => { /* draw the sketches, then */ cp.make(&mut host, &requests, &approvals, |request| picks_for(&request.sketch))?; }
     Err(warning) => warnings.push(warning),
 }
 ```

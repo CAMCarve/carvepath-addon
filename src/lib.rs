@@ -230,15 +230,16 @@ impl<'a> Carvepath<'a> {
         1 + requests.len()
     }
 
-    /// Make each request's toolpath in order, with the picks `picks` gives for its sketch's name
-    /// ([`picks`] or [`curve_picks`]; None or none: skipped, as a sketch with nothing in it),
+    /// Make each request's toolpath in order, with the picks `picks` gives for it (by its sketch,
+    /// or its name where two toolpaths over one sketch pick differently: [`picks`] or
+    /// [`curve_picks`]; None or none: skipped, as a sketch with nothing in it),
     /// and the hashes [`Carvepath::approvals`] gave. Returns the toolpaths made.
     pub fn make<H: Host>(
         &self,
         host: &mut H,
         requests: &[Request],
         approvals: &[String],
-        picks: impl Fn(&str) -> Option<Value>,
+        picks: impl Fn(&Request) -> Option<Value>,
     ) -> Result<Vec<String>, H::Error> {
         if host.calls() + Self::make_calls(requests) > CALL_BUDGET {
             return Err(host.over_budget(format!("the toolpaths need {} more host commands than this run has left", Self::make_calls(requests))));
@@ -246,7 +247,7 @@ impl<'a> Carvepath<'a> {
         let inches = self.job_in_inches(host)?;
         let mut made = vec![];
         for (r, approval) in requests.iter().zip(approvals) {
-            let Some(picked) = picks(&r.sketch).filter(|p| p.as_array().is_some_and(|a| !a.is_empty())) else { continue };
+            let Some(picked) = picks(r).filter(|p| p.as_array().is_some_and(|a| !a.is_empty())) else { continue };
             let mut params = r.params.clone();
             in_job_units(&mut params, inches);
             params["profiles"] = picked;
@@ -370,7 +371,7 @@ mod tests {
         let cp = Carvepath::new("/plugins/carvepath");
         let approvals = vec!["P".to_string(), "R".to_string(), "P".to_string()];
         let made = cp
-            .make(&mut h, &requests(), &approvals, |s| match s {
+            .make(&mut h, &requests(), &approvals, |r| match r.sketch.as_str() {
                 "A" => Some(picks(&json!(1), 2)),
                 "B" => Some(curve_picks(&json!(2), &["c1".to_string()])),
                 _ => Some(picks(&json!(3), 0)),
