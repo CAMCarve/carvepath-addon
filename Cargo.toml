@@ -1,6 +1,6 @@
 [package]
 name = "carvepath-addon"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "For SolidCraft plugins that make Carvepath toolpaths: run Carvepath's toolpath forms from inside another plugin's run"
 license = "Apache-2.0"

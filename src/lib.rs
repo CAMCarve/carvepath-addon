@@ -68,11 +68,30 @@ impl Request {
         Request { entry, sketch: sketch.into(), params }
     }
 
+    /// Cut with the design's tool `key` ("T5", from [`design_tools`]) instead of the request's own
+    /// sizes, or with those (Tool › None) when None. With a tool, the fields Carvepath fills from it
+    /// for the job's material and machine are left to it: its diameter, angle and tip, kind, pass
+    /// depth, stepover, feeds and speed. (Carvepath's form hook fills them in a run another plugin
+    /// starts too.)
+    pub fn with_tool(mut self, key: Option<String>) -> Self {
+        let Some(key) = key else { return self };
+        if let Some(o) = self.params.as_object_mut() {
+            for f in TOOL_FIELDS {
+                o.remove(*f);
+            }
+        }
+        self.params["tool"] = json!(key);
+        self
+    }
+
     /// The toolpath's name.
     pub fn name(&self) -> &str {
         self.params["name"].as_str().unwrap_or_default()
     }
 }
+
+/// The fields of Carvepath's toolpath forms that its hook fills from a Tool Database tool.
+const TOOL_FIELDS: &[&str] = &["tool_diameter", "bit_angle_deg", "tip_diameter", "tool_type", "pass_depth", "stepover", "feed", "plunge_feed", "rpm"];
 
 /// The lengths and feeds of Carvepath's toolpath forms, which it reads in the Job Setup's units.
 /// From Carvepath's `units_table.rs` (profile, pocket, drilling, chamfer, quick-engrave, fluting).
@@ -94,6 +113,77 @@ const LENGTHS: &[&str] = &[
     "fill_stepover",
 ];
 const FEEDS: &[&str] = &["feed", "plunge_feed"];
+
+/// The design's copy of its tool database, kept by Carvepath 0.4.0 and later
+/// (`{"library": name, "database": …}`): what a run another plugin starts uses, as it can't read
+/// the database's file.
+pub const TOOLS_KEY: &str = "org.carvepath.tools";
+
+/// A tool of the design's tool database, as an add-on needs it to pick a form and check a choice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesignTool {
+    /// Its number on the job's machine: what Carvepath's Tool field takes as "T<number>".
+    pub number: u32,
+    pub name: String,
+    /// Carvepath's word for its kind: end_mill, ball_nose, bull_nose, tapered_ball_nose, v_bit,
+    /// drill, laser…
+    pub kind: String,
+    /// mm.
+    pub diameter: f64,
+    /// A V-bit's included angle, degrees.
+    pub angle_deg: f64,
+}
+
+impl DesignTool {
+    /// "T5", as Carvepath's Tool field takes it.
+    pub fn key(&self) -> String {
+        format!("T{}", self.number)
+    }
+}
+
+/// Why a run another plugin starts can't touch the design's tools, if it can't: a Tool Database
+/// is loaded for the design but Carvepath hasn't kept a copy of it (a design from before 0.4.0).
+/// Such a run must then pass Tool › None and must not set the Job Setup, whose panel update would
+/// read the database's file, which a nested run may not do (and a refused read ends the run).
+pub fn tools_unkept(metadata: &Value) -> Option<String> {
+    let library = metadata[SETUP_KEY]["library"].as_str()?;
+    (metadata[TOOLS_KEY]["library"].as_str() != Some(library)).then(|| {
+        format!("Carvepath hasn't kept a copy of this design's Tool Database ({library}) yet: open it once with Carvepath's Setup › Tool Database (Carvepath 0.4.0 or later)")
+    })
+}
+
+/// The design's numbered tools on the job's machine, from Carvepath's copy of its database; Err
+/// says why there are none to use.
+pub fn design_tools(metadata: &Value) -> Result<Vec<DesignTool>, String> {
+    let setup = &metadata[SETUP_KEY];
+    if setup["library"].as_str().is_none() {
+        return Err("no Tool Database is loaded for this design: load one with Carvepath's Setup › Tool Database".into());
+    }
+    if let Some(why) = tools_unkept(metadata) {
+        return Err(why);
+    }
+    let db = &metadata[TOOLS_KEY]["database"];
+    let machine = setup["machine_name"].as_str().or_else(|| db["machines"][0].as_str()).unwrap_or_default();
+    let mut tools = vec![];
+    for t in db["groups"].as_array().into_iter().flatten().flat_map(|g| g["tools"].as_array().into_iter().flatten()) {
+        let number = t["numbers"].as_array().into_iter().flatten().find(|n| n["machine"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(machine))).and_then(|n| n["number"].as_u64());
+        let Some(number) = number else { continue };
+        tools.push(DesignTool {
+            number: number as u32,
+            name: t["name"].as_str().unwrap_or_default().to_string(),
+            kind: t["geometry"]["kind"].as_str().unwrap_or_default().to_string(),
+            diameter: t["geometry"]["diameter"].as_f64().unwrap_or(0.0),
+            angle_deg: t["geometry"]["angle_deg"].as_f64().unwrap_or(90.0),
+        });
+    }
+    Ok(tools)
+}
+
+/// The Job Setup's material size, (width, height, thickness) in mm, when there is one.
+pub fn job_size(metadata: &Value) -> Option<(f64, f64, f64)> {
+    let j = &metadata[SETUP_KEY]["job"];
+    Some((j["width"].as_f64()?, j["height"].as_f64()?, j["thickness"].as_f64()?))
+}
 
 /// Whether the design's Carvepath Job Setup (its [`SETUP_KEY`] metadata) is in inches.
 pub fn job_in_inches(setup: Option<&Value>) -> bool {
@@ -170,6 +260,30 @@ impl<'a> Carvepath<'a> {
     /// Run Carvepath's entry `entry` with `params`, as its form's OK would. One host command.
     pub fn run<H: Host>(&self, host: &mut H, entry: &str, approval: &str, params: Value) -> Result<Value, H::Error> {
         host.run("plugin.run", &json!({ "path": self.dir, "named": true, "approval": approval, "entry": entry, "params": params }))
+    }
+
+    /// The design's metadata. One host command.
+    pub fn metadata<H: Host>(&self, host: &mut H) -> Result<Value, H::Error> {
+        Ok(host.run("document.metadata", &json!({}))?["metadata"].clone())
+    }
+
+    /// Set the fields `params` gives of the design's Job Setup (Carvepath's `job-setup` form: units,
+    /// width, height, thickness…), the rest kept as they are. Returns a warning when it can't:
+    /// Carvepath not installed, or a design whose tools Carvepath hasn't kept (see [`tools_unkept`]).
+    pub fn set_job<H: Host>(&self, host: &mut H, metadata: &Value, params: Value) -> Result<Option<String>, H::Error> {
+        let why = match (self.unavailable(), tools_unkept(metadata)) {
+            (Some(why), _) => Some(why.to_string()),
+            (None, Some(why)) => Some(why),
+            (None, None) => None,
+        };
+        if let Some(why) = why {
+            return Ok(Some(format!("the Job Setup wasn't set: {why}")));
+        }
+        let Some(approval) = self.approval(host, "job-setup")? else {
+            return Ok(Some("the Job Setup wasn't set: Carvepath isn't installed".into()));
+        };
+        self.run(host, "job-setup", &approval, params)?;
+        Ok(None)
     }
 
     /// Whether the design's Job Setup is in inches. One host command.
@@ -338,6 +452,60 @@ mod tests {
     #[test]
     fn picks_name_every_profile() {
         assert_eq!(picks(&json!(7), 2), json!([{"type": "profile", "sketch": 7, "index": 0}, {"type": "profile", "sketch": 7, "index": 1}]));
+    }
+
+    fn shop(machine_name: Option<&str>, kept: Option<&str>) -> Value {
+        let mut setup = json!({"library": "shop", "job": {"units": "in", "width": 600.0, "height": 400.0, "thickness": 19.0}});
+        if let Some(m) = machine_name {
+            setup["machine_name"] = json!(m);
+        }
+        let mut meta = json!({ SETUP_KEY: setup });
+        if let Some(k) = kept {
+            meta[TOOLS_KEY] = json!({"library": k, "database": {"machines": ["Router"], "groups": [{"name": "All", "tools": [
+                {"name": "1/4 in end mill", "geometry": {"kind": "end_mill", "diameter": 6.35}, "numbers": [{"machine": "router", "number": 2}, {"machine": "Other", "number": 9}]},
+                {"name": "90 deg V-bit", "geometry": {"kind": "v_bit", "diameter": 12.7}, "numbers": [{"machine": "Router", "number": 5}]},
+                {"name": "unnumbered", "geometry": {"kind": "drill", "diameter": 3.0}, "numbers": []}
+            ]}]}});
+        }
+        meta
+    }
+
+    #[test]
+    fn a_request_with_a_tool_leaves_its_sizes_and_feeds_to_carvepath() {
+        let r = Request::new("fluting", "S", json!({"name": "F", "depth": 3.0, "tool_type": "v_bit", "tool_diameter": 6.0, "bit_angle_deg": 90, "feed": 1000}));
+        assert_eq!(r.clone().with_tool(None), r);
+        let t = r.with_tool(Some("T5".into()));
+        assert_eq!(t.params["tool"], "T5");
+        assert_eq!(t.params["depth"], 3.0);
+        assert!(["tool_type", "tool_diameter", "bit_angle_deg", "feed"].iter().all(|f| t.params.get(*f).is_none()));
+    }
+
+    #[test]
+    fn design_tools_are_the_numbered_ones_on_the_jobs_machine() {
+        let tools = design_tools(&shop(None, Some("shop"))).unwrap();
+        assert_eq!(tools.iter().map(|t| (t.key(), t.kind.as_str())).collect::<Vec<_>>(), vec![("T2".into(), "end_mill"), ("T5".into(), "v_bit")]);
+        assert_eq!(design_tools(&shop(Some("Other"), Some("shop"))).unwrap().len(), 1);
+        assert!((tools[0].diameter - 6.35).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tools_need_a_database_and_carvepaths_copy_of_it() {
+        assert!(design_tools(&json!({})).is_err());
+        assert!(design_tools(&shop(None, None)).is_err());
+        assert!(design_tools(&shop(None, Some("old"))).is_err());
+        assert!(tools_unkept(&shop(None, None)).is_some());
+        assert!(tools_unkept(&shop(None, Some("shop"))).is_none());
+        // No database loaded: nothing to keep.
+        assert!(tools_unkept(&json!({ SETUP_KEY: {"job": {}} })).is_none());
+        assert_eq!(job_size(&shop(None, None)), Some((600.0, 400.0, 19.0)));
+    }
+
+    #[test]
+    fn the_job_setup_is_left_alone_when_carvepaths_copy_is_missing() {
+        let mut h = Fake::default();
+        let w = Carvepath::new("/p").set_job(&mut h, &shop(None, None), json!({"thickness": "19 mm"})).unwrap();
+        assert!(w.unwrap().contains("Tool Database"));
+        assert!(h.asked.is_empty());
     }
 
     #[test]
