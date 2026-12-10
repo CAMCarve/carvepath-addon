@@ -1,0 +1,11 @@
+[package]
+name = "carvepath-addon"
+version = "0.1.0"
+edition = "2024"
+description = "For SolidCraft plugins that make Carvepath toolpaths: run Carvepath's toolpath forms from inside another plugin's run"
+license = "Apache-2.0"
+repository = "https://github.com/CAMCarve/carvepath-addon"
+publish = false
+
+[dependencies]
+serde_json = "1"

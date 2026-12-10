@@ -1,0 +1,422 @@
+//! For SolidCraft plugins that make Carvepath toolpaths ("add-ons"): run Carvepath's toolpath
+//! forms from inside the add-on's own run, as the forms' OK would, so each toolpath is one
+//! like Carvepath makes itself: drawn, timed, and editable or redrawable from its Toolpaths panel.
+//!
+//! What SolidCraft allows, and how this crate deals with it:
+//!
+//! - **`plugin.run` takes an installed plugin only by its folder's full path**, and no command a
+//!   plugin may run reports that path. So the add-on is told it when it is built
+//!   ([`Carvepath::new`] takes it) and says so if it wasn't ([`Carvepath::unavailable`]).
+//! - **Carvepath's approval hash changes with every Carvepath update.** It is asked for on each
+//!   run with `plugin.tools` ([`Carvepath::approval`]), which answers an empty list, not an
+//!   error, when Carvepath isn't installed.
+//! - **Any host command that fails ends the add-on's whole run and undoes it,** even when the
+//!   add-on handles the error. So everything that could fail is checked first: Carvepath
+//!   installed, every entry found, the host-call budget.
+//! - **A plugin run from another plugin reaches no folder at all.** SolidCraft also runs the
+//!   form's dialog hook for every field the caller leaves out, and Carvepath's hook fills the Tool
+//!   from its Tool Database, whose file it then can't read. So every request names Carvepath's
+//!   Tool › None ([`NO_TOOL`]): the sizes given are used as they are. Needs Carvepath 0.3.0.
+//! - **Carvepath reads a toolpath form in its Job Setup's units,** whatever the form's `units`
+//!   says. Requests are written in mm and converted for an inch job ([`in_job_units`]).
+//! - **Undeclared params are refused** by the host ("is not an input of this entry").
+//!
+//! Nothing here calls SolidCraft directly: the add-on passes its own host as a [`Host`], so this
+//! crate is unit-tested natively.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo))]
+
+use serde_json::{Value, json};
+
+/// The design metadata key Carvepath keeps its job (its toolpaths) under.
+pub const JOB_KEY: &str = "org.carvepath.job";
+
+/// The design metadata key Carvepath keeps its Job Setup under.
+pub const SETUP_KEY: &str = "org.carvepath.setup";
+
+/// Carvepath's Tool choice for no Tool Database tool: the form's own sizes, speeds and feeds.
+pub const NO_TOOL: &str = "none";
+
+/// The most host commands one run may make (SolidCraft's limit is 256; a little is kept back).
+pub const CALL_BUDGET: usize = 250;
+
+/// The add-on's host: SolidCraft's `commands::run`, through the add-on's own bindings.
+pub trait Host {
+    type Error;
+    /// Run SolidCraft command `command` with `params`; its reply as JSON.
+    fn run(&mut self, command: &str, params: &Value) -> Result<Value, Self::Error>;
+    /// Host commands this run has made so far.
+    fn calls(&self) -> usize;
+    /// An error of the add-on's own kind, for a run that would go past [`CALL_BUDGET`].
+    fn over_budget(&self, message: String) -> Self::Error;
+}
+
+/// One toolpath to ask Carvepath for: its form (`entry`), the sketch whose profiles or curves it
+/// cuts, and the form's params in mm, all but the picks (added once the sketch exists).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub entry: &'static str,
+    pub sketch: String,
+    pub params: Value,
+}
+
+impl Request {
+    /// A request for form `entry` over `sketch`'s profiles; `params` in mm, naming the toolpath.
+    pub fn new(entry: &'static str, sketch: impl Into<String>, params: Value) -> Self {
+        let mut params = params;
+        params["units"] = json!("mm");
+        params["tool"] = json!(NO_TOOL);
+        Request { entry, sketch: sketch.into(), params }
+    }
+
+    /// The toolpath's name.
+    pub fn name(&self) -> &str {
+        self.params["name"].as_str().unwrap_or_default()
+    }
+}
+
+/// The lengths and feeds of Carvepath's toolpath forms, which it reads in the Job Setup's units.
+/// From Carvepath's `units_table.rs` (profile, pocket, drilling, chamfer, quick-engrave, fluting).
+const LENGTHS: &[&str] = &[
+    "depth",
+    "tool_diameter",
+    "allowance",
+    "final_pass",
+    "peck",
+    "min_diameter",
+    "max_diameter",
+    "width",
+    "tip_diameter",
+    "pass_depth",
+    "tab_spacing",
+    "tab_length",
+    "tab_thickness",
+    "ramp_length",
+    "fill_stepover",
+];
+const FEEDS: &[&str] = &["feed", "plunge_feed"];
+
+/// Whether the design's Carvepath Job Setup (its [`SETUP_KEY`] metadata) is in inches.
+pub fn job_in_inches(setup: Option<&Value>) -> bool {
+    setup.and_then(|s| s["job"]["units"].as_str()) == Some("in")
+}
+
+/// `params` (in mm) in the job's units: an inch job gets its lengths and feeds in inches.
+pub fn in_job_units(params: &mut Value, inches: bool) {
+    if !inches {
+        return;
+    }
+    for k in LENGTHS.iter().chain(FEEDS) {
+        if let Some(v) = params[*k].as_f64() {
+            params[*k] = json!(v / 25.4);
+        }
+    }
+    params["units"] = json!("in");
+}
+
+/// Every profile of sketch `sketch_id` (`count` of them, as `sketch.finish` reports), picked as
+/// Carvepath's forms take picks.
+pub fn picks(sketch_id: &Value, count: usize) -> Value {
+    json!((0..count).map(|i| json!({ "type": "profile", "sketch": sketch_id, "index": i })).collect::<Vec<_>>())
+}
+
+/// The add-on's toolpaths in the design's job (`ours`: every name it can make) that this run
+/// doesn't make again (`making`). Remade ones need no removing: Carvepath replaces a toolpath by
+/// name.
+pub fn stale(job: Option<&Value>, ours: &[&str], making: &[&str]) -> Vec<String> {
+    job.and_then(|j| j["toolpaths"].as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t["name"].as_str())
+                .filter(|n| ours.contains(n) && !making.contains(n))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Carvepath, installed in `dir` (the full path of its folder in SolidCraft's plugins folder).
+#[derive(Debug, Clone, Copy)]
+pub struct Carvepath<'a> {
+    dir: &'a str,
+}
+
+impl<'a> Carvepath<'a> {
+    /// Carvepath installed in `dir`; empty when the add-on's build wasn't told where.
+    pub fn new(dir: &'a str) -> Self {
+        Carvepath { dir }
+    }
+
+    /// Why this build can't run Carvepath, if it can't.
+    pub fn unavailable(&self) -> Option<&'static str> {
+        self.dir.is_empty().then_some("this build of the plugin doesn't know where Carvepath is installed (build it with tools/package.sh)")
+    }
+
+    /// Carvepath's current approval hash for its entry `entry`; None when Carvepath isn't
+    /// installed (or has no such entry). One host command.
+    pub fn approval<H: Host>(&self, host: &mut H, entry: &str) -> Result<Option<String>, H::Error> {
+        let reply = host.run("plugin.tools", &json!({ "name": format!("carvepath.{entry}") }))?;
+        Ok(reply["tools"][0]["approval"].as_str().map(str::to_string))
+    }
+
+    /// Run Carvepath's entry `entry` with `params`, as its form's OK would. One host command.
+    pub fn run<H: Host>(&self, host: &mut H, entry: &str, approval: &str, params: Value) -> Result<Value, H::Error> {
+        host.run("plugin.run", &json!({ "path": self.dir, "named": true, "approval": approval, "entry": entry, "params": params }))
+    }
+
+    /// Whether the design's Job Setup is in inches. One host command.
+    pub fn job_in_inches<H: Host>(&self, host: &mut H) -> Result<bool, H::Error> {
+        let doc = host.run("document.metadata", &json!({}))?;
+        Ok(job_in_inches(doc["metadata"].get(SETUP_KEY)))
+    }
+
+    /// Remove the add-on's toolpaths from an earlier run that this run won't make again
+    /// (`ours`: every name it can make; `making`: this run's). Carvepath deletes their drawings,
+    /// and reads the toolpaths' sketches as it does, so call this before deleting the add-on's own
+    /// sketches. Returns a warning when they had to stay (Carvepath not installed, say).
+    pub fn remove_stale<H: Host>(&self, host: &mut H, ours: &[&str], making: &[&str]) -> Result<Option<String>, H::Error> {
+        let doc = host.run("document.metadata", &json!({}))?;
+        let stale = stale(doc["metadata"].get(JOB_KEY), ours, making);
+        if stale.is_empty() {
+            return Ok(None);
+        }
+        if let Some(why) = self.unavailable() {
+            return Ok(Some(format!("the earlier run's toolpaths ({}) could not be removed: {why}", stale.join(", "))));
+        }
+        let Some(manage) = self.approval(host, "toolpaths-manage")? else {
+            return Ok(Some(format!("Carvepath isn't installed: the earlier run's toolpaths ({}) could not be removed", stale.join(", "))));
+        };
+        if host.calls() + stale.len() > CALL_BUDGET {
+            return Err(host.over_budget(format!("removing the earlier run's {} toolpaths would pass this run's {CALL_BUDGET} host commands", stale.len())));
+        }
+        for name in &stale {
+            self.run(host, "toolpaths-manage", &manage, json!({ "action": "remove", "name": name }))?;
+        }
+        Ok(None)
+    }
+
+    /// The approval hash of every request's entry, in order, asked once per entry; Err(warning)
+    /// when Carvepath (or one of its entries) isn't installed, so nothing is made.
+    pub fn approvals<H: Host>(&self, host: &mut H, requests: &[Request]) -> Result<Result<Vec<String>, String>, H::Error> {
+        if let Some(why) = self.unavailable() {
+            return Ok(Err(format!("{why}: the toolpaths were skipped")));
+        }
+        let mut known: Vec<(&str, String)> = vec![];
+        let mut out = vec![];
+        for r in requests {
+            if let Some((_, a)) = known.iter().find(|(e, _)| *e == r.entry) {
+                out.push(a.clone());
+                continue;
+            }
+            match self.approval(host, r.entry)? {
+                Some(a) => {
+                    known.push((r.entry, a.clone()));
+                    out.push(a);
+                }
+                None => return Ok(Err(format!("Carvepath isn't installed (or has no {} form): the toolpaths were skipped", r.entry))),
+            }
+        }
+        Ok(Ok(out))
+    }
+
+    /// Host commands [`Carvepath::make`] needs for `requests`, past [`Carvepath::approvals`].
+    pub fn make_calls(requests: &[Request]) -> usize {
+        1 + requests.len()
+    }
+
+    /// Make each request's toolpath in order over its sketch, whose id and profile count
+    /// `sketch` gives (None: skipped, as a sketch with nothing in it), with the hashes
+    /// [`Carvepath::approvals`] gave. Returns the toolpaths made.
+    pub fn make<H: Host>(
+        &self,
+        host: &mut H,
+        requests: &[Request],
+        approvals: &[String],
+        sketch: impl Fn(&str) -> Option<(Value, usize)>,
+    ) -> Result<Vec<String>, H::Error> {
+        if host.calls() + Self::make_calls(requests) > CALL_BUDGET {
+            return Err(host.over_budget(format!("the toolpaths need {} more host commands than this run has left", Self::make_calls(requests))));
+        }
+        let inches = self.job_in_inches(host)?;
+        let mut made = vec![];
+        for (r, approval) in requests.iter().zip(approvals) {
+            let Some((id, count)) = sketch(&r.sketch).filter(|(_, n)| *n > 0) else { continue };
+            let mut params = r.params.clone();
+            in_job_units(&mut params, inches);
+            params["profiles"] = picks(&id, count);
+            self.run(host, r.entry, approval, params)?;
+            made.push(r.name().to_string());
+        }
+        Ok(made)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host that answers from a script and records what it was asked.
+    #[derive(Default)]
+    struct Fake {
+        asked: Vec<(String, Value)>,
+        tools: Vec<(String, String)>,
+        metadata: Value,
+    }
+
+    impl Host for Fake {
+        type Error = String;
+        fn run(&mut self, command: &str, params: &Value) -> Result<Value, String> {
+            self.asked.push((command.to_string(), params.clone()));
+            Ok(match command {
+                "plugin.tools" => {
+                    let name = params["name"].as_str().unwrap_or_default();
+                    let tools: Vec<Value> = self.tools.iter().filter(|(n, _)| n == name).map(|(_, a)| json!({ "approval": a })).collect();
+                    json!({ "tools": tools })
+                }
+                "document.metadata" => json!({ "metadata": self.metadata }),
+                _ => json!({}),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.asked.len()
+        }
+        fn over_budget(&self, message: String) -> String {
+            message
+        }
+    }
+
+    fn installed() -> Fake {
+        Fake {
+            tools: vec![("carvepath.pocket".into(), "P".into()), ("carvepath.profile".into(), "R".into()), ("carvepath.toolpaths-manage".into(), "M".into())],
+            metadata: json!({}),
+            ..Fake::default()
+        }
+    }
+
+    fn requests() -> Vec<Request> {
+        vec![
+            Request::new("pocket", "A", json!({ "name": "Pocket", "depth": 12.7, "tool_diameter": 6.35 })),
+            Request::new("profile", "B", json!({ "name": "Profile", "depth": 19.0, "tool_diameter": 6.35 })),
+            Request::new("pocket", "C", json!({ "name": "Second pocket", "depth": 3.0, "tool_diameter": 3.175 })),
+        ]
+    }
+
+    #[test]
+    fn a_request_names_no_library_tool_and_is_in_mm() {
+        let r = Request::new("pocket", "S", json!({ "name": "P", "units": "in" }));
+        assert_eq!(r.params["tool"], NO_TOOL);
+        assert_eq!(r.params["units"], "mm");
+        assert_eq!(r.name(), "P");
+    }
+
+    #[test]
+    fn an_inch_job_gets_lengths_and_feeds_in_inches() {
+        assert!(job_in_inches(Some(&json!({"job": {"units": "in"}}))));
+        assert!(!job_in_inches(Some(&json!({"job": {"units": "mm"}}))));
+        assert!(!job_in_inches(None));
+        let mut p = json!({ "depth": 25.4, "tool_diameter": 6.35, "feed": 2540.0, "tabs": 4, "side": "outside" });
+        in_job_units(&mut p, true);
+        assert_eq!(p["units"], "in");
+        assert!((p["depth"].as_f64().unwrap_or_default() - 1.0).abs() < 1e-12);
+        assert!((p["tool_diameter"].as_f64().unwrap_or_default() - 0.25).abs() < 1e-12);
+        assert!((p["feed"].as_f64().unwrap_or_default() - 100.0).abs() < 1e-12);
+        assert_eq!(p["tabs"], 4, "counts stay");
+        let mut m = json!({ "depth": 3.0 });
+        in_job_units(&mut m, false);
+        assert_eq!(m, json!({ "depth": 3.0 }));
+    }
+
+    #[test]
+    fn picks_name_every_profile() {
+        assert_eq!(picks(&json!(7), 2), json!([{"type": "profile", "sketch": 7, "index": 0}, {"type": "profile", "sketch": 7, "index": 1}]));
+    }
+
+    #[test]
+    fn stale_is_ours_not_made_again() {
+        let job = json!({"toolpaths": [{"name": "A"}, {"name": "B"}, {"name": "Someone else's"}]});
+        assert_eq!(stale(Some(&job), &["A", "B"], &["A"]), vec!["B".to_string()]);
+        assert!(stale(None, &["A"], &[]).is_empty());
+    }
+
+    #[test]
+    fn approvals_ask_once_per_form() {
+        let mut h = installed();
+        let a = Carvepath::new("/plugins/carvepath").approvals(&mut h, &requests());
+        assert_eq!(a, Ok(Ok(vec!["P".to_string(), "R".to_string(), "P".to_string()])));
+        assert_eq!(h.asked.len(), 2, "pocket and profile, once each");
+    }
+
+    #[test]
+    fn without_carvepath_nothing_is_made() {
+        let mut h = Fake::default();
+        let a = Carvepath::new("/plugins/carvepath").approvals(&mut h, &requests());
+        assert!(matches!(a, Ok(Err(w)) if w.contains("isn't installed")));
+        let mut h = installed();
+        let a = Carvepath::new("").approvals(&mut h, &requests());
+        assert!(matches!(a, Ok(Err(w)) if w.contains("doesn't know where")));
+        assert!(h.asked.is_empty(), "no host command for an unconfigured build");
+    }
+
+    #[test]
+    fn make_runs_each_form_with_picks_in_job_units() {
+        let mut h = installed();
+        h.metadata = json!({ SETUP_KEY: {"job": {"units": "in"}} });
+        let cp = Carvepath::new("/plugins/carvepath");
+        let approvals = vec!["P".to_string(), "R".to_string(), "P".to_string()];
+        let made = cp
+            .make(&mut h, &requests(), &approvals, |s| match s {
+                "A" => Some((json!(1), 2)),
+                "B" => Some((json!(2), 1)),
+                _ => Some((json!(3), 0)),
+            })
+            .unwrap_or_default();
+        assert_eq!(made, vec!["Pocket".to_string(), "Profile".to_string()], "an empty sketch is skipped");
+        let runs: Vec<&Value> = h.asked.iter().filter(|(c, _)| c == "plugin.run").map(|(_, p)| p).collect();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["path"], "/plugins/carvepath");
+        assert_eq!(runs[0]["entry"], "pocket");
+        assert_eq!(runs[0]["approval"], "P");
+        assert_eq!(runs[0]["named"], true);
+        assert_eq!(runs[0]["params"]["units"], "in");
+        assert!((runs[0]["params"]["depth"].as_f64().unwrap_or_default() - 0.5).abs() < 1e-12);
+        assert_eq!(runs[0]["params"]["profiles"].as_array().map(Vec::len), Some(2));
+        assert_eq!(runs[1]["params"]["tool"], NO_TOOL);
+    }
+
+    #[test]
+    fn remove_stale_removes_only_what_isnt_remade() {
+        let mut h = installed();
+        h.metadata = json!({ JOB_KEY: {"toolpaths": [{"name": "Pocket"}, {"name": "Old"}, {"name": "Theirs"}]} });
+        let w = Carvepath::new("/plugins/carvepath").remove_stale(&mut h, &["Pocket", "Old"], &["Pocket"]);
+        assert_eq!(w, Ok(None));
+        let removed: Vec<&Value> = h.asked.iter().filter(|(c, _)| c == "plugin.run").map(|(_, p)| &p["params"]).collect();
+        assert_eq!(removed, vec![&json!({"action": "remove", "name": "Old"})]);
+    }
+
+    #[test]
+    fn remove_stale_warns_without_carvepath() {
+        let mut h = Fake { metadata: json!({ JOB_KEY: {"toolpaths": [{"name": "Old"}]} }), ..Fake::default() };
+        let w = Carvepath::new("/plugins/carvepath").remove_stale(&mut h, &["Old"], &[]);
+        assert!(matches!(w, Ok(Some(m)) if m.contains("Old")));
+    }
+
+    #[test]
+    fn the_budget_is_checked_before_anything_is_made() {
+        struct Spent(Fake);
+        impl Host for Spent {
+            type Error = String;
+            fn run(&mut self, c: &str, p: &Value) -> Result<Value, String> {
+                self.0.run(c, p)
+            }
+            fn calls(&self) -> usize {
+                CALL_BUDGET - 1
+            }
+            fn over_budget(&self, m: String) -> String {
+                m
+            }
+        }
+        let mut h = Spent(installed());
+        let r = Carvepath::new("/p").make(&mut h, &requests(), &["P".into(), "R".into(), "P".into()], |_| Some((json!(1), 1)));
+        assert!(r.is_err());
+        assert!(h.0.asked.is_empty(), "nothing run");
+    }
+}
