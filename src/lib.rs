@@ -179,6 +179,15 @@ pub fn design_tools(metadata: &Value) -> Result<Vec<DesignTool>, String> {
     Ok(tools)
 }
 
+/// The materials of the design's tool database (Carvepath's copy of it): what Job Setup's
+/// Material takes (Carvepath 0.4.0 and later), its tools' feeds and speeds being that material's.
+pub fn design_materials(metadata: &Value) -> Vec<String> {
+    if tools_unkept(metadata).is_some() || metadata[SETUP_KEY]["library"].as_str().is_none() {
+        return vec![];
+    }
+    metadata[TOOLS_KEY]["database"]["materials"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)).collect()
+}
+
 /// The Job Setup's material size, (width, height, thickness) in mm, when there is one.
 pub fn job_size(metadata: &Value) -> Option<(f64, f64, f64)> {
     let j = &metadata[SETUP_KEY]["job"];
@@ -461,7 +470,7 @@ mod tests {
         }
         let mut meta = json!({ SETUP_KEY: setup });
         if let Some(k) = kept {
-            meta[TOOLS_KEY] = json!({"library": k, "database": {"machines": ["Router"], "groups": [{"name": "All", "tools": [
+            meta[TOOLS_KEY] = json!({"library": k, "database": {"machines": ["Router"], "materials": ["Softwood", "MDF"], "groups": [{"name": "All", "tools": [
                 {"name": "1/4 in end mill", "geometry": {"kind": "end_mill", "diameter": 6.35}, "numbers": [{"machine": "router", "number": 2}, {"machine": "Other", "number": 9}]},
                 {"name": "90 deg V-bit", "geometry": {"kind": "v_bit", "diameter": 12.7}, "numbers": [{"machine": "Router", "number": 5}]},
                 {"name": "unnumbered", "geometry": {"kind": "drill", "diameter": 3.0}, "numbers": []}
@@ -498,6 +507,8 @@ mod tests {
         // No database loaded: nothing to keep.
         assert!(tools_unkept(&json!({ SETUP_KEY: {"job": {}} })).is_none());
         assert_eq!(job_size(&shop(None, None)), Some((600.0, 400.0, 19.0)));
+        assert_eq!(design_materials(&shop(None, Some("shop"))), vec!["Softwood".to_string(), "MDF".into()]);
+        assert!(design_materials(&shop(None, Some("old"))).is_empty());
     }
 
     #[test]
