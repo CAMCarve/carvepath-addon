@@ -166,7 +166,12 @@ pub fn design_tools(metadata: &Value) -> Result<Vec<DesignTool>, String> {
     let machine = setup["machine_name"].as_str().or_else(|| db["machines"][0].as_str()).unwrap_or_default();
     let mut tools = vec![];
     for t in db["groups"].as_array().into_iter().flatten().flat_map(|g| g["tools"].as_array().into_iter().flatten()) {
-        let number = t["numbers"].as_array().into_iter().flatten().find(|n| n["machine"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(machine))).and_then(|n| n["number"].as_u64());
+        let number = t["numbers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|n| n["machine"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(machine)))
+            .and_then(|n| n["number"].as_u64());
         let Some(number) = number else { continue };
         tools.push(DesignTool {
             number: number as u32,
@@ -318,7 +323,9 @@ impl<'a> Carvepath<'a> {
             return Ok(Some(format!("Carvepath isn't installed: the earlier run's toolpaths ({}) could not be removed", stale.join(", "))));
         };
         if host.calls() + stale.len() > CALL_BUDGET {
-            return Err(host.over_budget(format!("removing the earlier run's {} toolpaths would pass this run's {CALL_BUDGET} host commands", stale.len())));
+            return Err(
+                host.over_budget(format!("removing the earlier run's {} toolpaths would pass this run's {CALL_BUDGET} host commands", stale.len()))
+            );
         }
         for name in &stale {
             self.run(host, "toolpaths-manage", &manage, json!({ "action": "remove", "name": name }))?;
@@ -419,7 +426,11 @@ mod tests {
 
     fn installed() -> Fake {
         Fake {
-            tools: vec![("carvepath.pocket".into(), "P".into()), ("carvepath.profile".into(), "R".into()), ("carvepath.toolpaths-manage".into(), "M".into())],
+            tools: vec![
+                ("carvepath.pocket".into(), "P".into()),
+                ("carvepath.profile".into(), "R".into()),
+                ("carvepath.toolpaths-manage".into(), "M".into()),
+            ],
             metadata: json!({}),
             ..Fake::default()
         }
@@ -481,7 +492,11 @@ mod tests {
 
     #[test]
     fn a_request_with_a_tool_leaves_its_sizes_and_feeds_to_carvepath() {
-        let r = Request::new("fluting", "S", json!({"name": "F", "depth": 3.0, "tool_type": "v_bit", "tool_diameter": 6.0, "bit_angle_deg": 90, "feed": 1000}));
+        let r = Request::new(
+            "fluting",
+            "S",
+            json!({"name": "F", "depth": 3.0, "tool_type": "v_bit", "tool_diameter": 6.0, "bit_angle_deg": 90, "feed": 1000}),
+        );
         assert_eq!(r.clone().with_tool(None), r);
         let t = r.with_tool(Some("T5".into()));
         assert_eq!(t.params["tool"], "T5");
