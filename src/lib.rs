@@ -5,8 +5,10 @@
 //! What SolidCraft allows, and how this crate deals with it:
 //!
 //! - **`plugin.run` takes an installed plugin only by its folder's full path**, and no command a
-//!   plugin may run reports that path. So the add-on is told it when it is built
-//!   ([`Carvepath::new`] takes it) and says so if it wasn't ([`Carvepath::unavailable`]).
+//!   plugin may run reports that path. So the add-on asks for a read-only folder named
+//!   [`PLUGINS_GRANT`], granted SolidCraft's plugins folder when it is installed, and
+//!   [`Carvepath::locate`] reads that folder's path from `plugin.grants` (a build may name
+//!   Carvepath's folder instead). Without either, [`Carvepath::unavailable`] says why.
 //! - **Carvepath's approval hash changes with every Carvepath update.** It is asked for on each
 //!   run with `plugin.tools` ([`Carvepath::approval`]), which answers an empty list, not an
 //!   error, when Carvepath isn't installed.
@@ -26,6 +28,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo))]
 
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 /// The design metadata key Carvepath keeps its job (its toolpaths) under.
 pub const JOB_KEY: &str = "org.carvepath.job";
@@ -247,21 +250,58 @@ pub fn stale(job: Option<&Value>, ours: &[&str], making: &[&str]) -> Vec<String>
     present.into_iter().filter(|n| all || !making.contains(n)).map(str::to_string).collect()
 }
 
+/// The name of the read-only folder an add-on asks for in its manifest
+/// (`runtime.permissions.files`), granted SolidCraft's plugins folder when it is installed, so
+/// [`Carvepath::locate`] can find Carvepath's folder in it.
+pub const PLUGINS_GRANT: &str = "plugins";
+
+/// Carvepath's folder in SolidCraft's plugins folder `plugins`: `<plugins>/carvepath`, or
+/// `plugins` itself when the folder granted was Carvepath's own.
+pub fn carvepath_folder(plugins: &str) -> String {
+    let plugins = plugins.trim_end_matches(['/', '\\']);
+    let windows = plugins.contains('\\') && !plugins.contains('/');
+    let last = plugins.rsplit(['/', '\\']).next().unwrap_or_default();
+    if last == "carvepath" { plugins.to_string() } else { format!("{plugins}{}carvepath", if windows { '\\' } else { '/' }) }
+}
+
 /// Carvepath, installed in `dir` (the full path of its folder in SolidCraft's plugins folder).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Carvepath<'a> {
-    dir: &'a str,
+    dir: Cow<'a, str>,
 }
 
 impl<'a> Carvepath<'a> {
-    /// Carvepath installed in `dir`; empty when the add-on's build wasn't told where.
+    /// Carvepath installed in `dir`; empty when the add-on doesn't know where.
     pub fn new(dir: &'a str) -> Self {
-        Carvepath { dir }
+        Carvepath { dir: Cow::Borrowed(dir) }
     }
 
-    /// Why this build can't run Carvepath, if it can't.
+    /// Carvepath for add-on `addon` (its plugin id): in the folder the add-on was built with,
+    /// when `built_in` names one (no host command); else in the plugins folder granted to the
+    /// add-on as [`PLUGINS_GRANT`] (one host command, `plugin.grants`, in the `plugin` group the
+    /// add-on already has). Neither: [`Carvepath::unavailable`] says how to grant it.
+    pub fn locate<H: Host>(host: &mut H, addon: &str, built_in: &'a str) -> Result<Self, H::Error> {
+        if !built_in.is_empty() {
+            return Ok(Carvepath::new(built_in));
+        }
+        let reply = host.run("plugin.grants", &json!({}))?;
+        let granted = reply["grants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| g["id"].as_str() == Some(addon))
+            .flat_map(|g| g["folders"].as_array().into_iter().flatten())
+            .find(|f| f["name"].as_str() == Some(PLUGINS_GRANT))
+            .and_then(|f| f["folder"].as_str())
+            .filter(|folder| !folder.is_empty());
+        Ok(Carvepath { dir: Cow::Owned(granted.map(carvepath_folder).unwrap_or_default()) })
+    }
+
+    /// Why the add-on can't run Carvepath, if it can't.
     pub fn unavailable(&self) -> Option<&'static str> {
-        self.dir.is_empty().then_some("this build of the plugin doesn't know where Carvepath is installed (build it with tools/package.sh)")
+        self.dir.is_empty().then_some(
+            "the plugin doesn't know where Carvepath is installed: install the plugin again and grant its `plugins` folder SolidCraft's plugins folder (on a Mac, ~/Library/Application Support/SolidCraft/plugins)",
+        )
     }
 
     /// Carvepath's current approval hash for its entry `entry`; None when Carvepath isn't
@@ -273,7 +313,7 @@ impl<'a> Carvepath<'a> {
 
     /// Run Carvepath's entry `entry` with `params`, as its form's OK would. One host command.
     pub fn run<H: Host>(&self, host: &mut H, entry: &str, approval: &str, params: Value) -> Result<Value, H::Error> {
-        host.run("plugin.run", &json!({ "path": self.dir, "named": true, "approval": approval, "entry": entry, "params": params }))
+        host.run("plugin.run", &json!({ "path": self.dir.as_ref(), "named": true, "approval": approval, "entry": entry, "params": params }))
     }
 
     /// The design's metadata. One host command.
@@ -413,6 +453,13 @@ mod tests {
                     json!({ "tools": tools })
                 }
                 "document.metadata" => json!({ "metadata": self.metadata }),
+                "plugin.grants" => json!({ "grants": [
+                    { "id": "carvepath", "folders": [{ "name": "plugins", "folder": "/wrong", "read": true, "write": false }] },
+                    { "id": "my-addon", "folders": [
+                        { "name": "other", "folder": "/other", "read": true, "write": false },
+                        { "name": "plugins", "folder": "/Users/someone/Library/Application Support/SolidCraft/plugins", "read": true, "write": false },
+                    ] },
+                ] }),
                 _ => json!({}),
             })
         }
@@ -636,5 +683,39 @@ mod tests {
         let r = Carvepath::new("/p").make(&mut h, &requests(), &["P".into(), "R".into(), "P".into()], |_| Some(picks(&json!(1), 1)));
         assert!(r.is_err());
         assert!(h.0.asked.is_empty(), "nothing run");
+    }
+
+    #[test]
+    fn locate_finds_carvepath_in_the_plugins_folder_granted_to_the_addon() {
+        let mut h = installed();
+        let cp = Carvepath::locate(&mut h, "my-addon", "").unwrap();
+        assert!(cp.unavailable().is_none());
+        assert_eq!(h.asked, vec![("plugin.grants".to_string(), json!({}))]);
+        cp.run(&mut h, "profile", "P", json!({})).unwrap();
+        assert_eq!(h.asked[1].1["path"], "/Users/someone/Library/Application Support/SolidCraft/plugins/carvepath");
+    }
+
+    #[test]
+    fn locate_without_the_grant_says_how_to_give_it() {
+        let mut h = installed();
+        let cp = Carvepath::locate(&mut h, "not-granted", "").unwrap();
+        assert!(cp.unavailable().is_some_and(|why| why.contains("`plugins` folder")));
+    }
+
+    #[test]
+    fn a_folder_the_build_names_wins_with_no_host_command() {
+        let mut h = installed();
+        let cp = Carvepath::locate(&mut h, "my-addon", "/built/carvepath").unwrap();
+        assert!(h.asked.is_empty());
+        cp.run(&mut h, "profile", "P", json!({})).unwrap();
+        assert_eq!(h.asked[0].1["path"], "/built/carvepath");
+    }
+
+    #[test]
+    fn carvepaths_folder_in_the_plugins_folder() {
+        assert_eq!(carvepath_folder("/a/plugins"), "/a/plugins/carvepath");
+        assert_eq!(carvepath_folder("/a/plugins/"), "/a/plugins/carvepath");
+        assert_eq!(carvepath_folder("/a/plugins/carvepath"), "/a/plugins/carvepath", "Carvepath's own folder granted");
+        assert_eq!(carvepath_folder(r"C:\Users\x\AppData\SolidCraft\plugins"), r"C:\Users\x\AppData\SolidCraft\plugins\carvepath");
     }
 }

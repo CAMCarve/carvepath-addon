@@ -17,7 +17,9 @@ carvepath-addon = { git = "https://github.com/CAMCarve/carvepath-addon", tag = "
 Implement `Host` over your plugin's `commands::run`, then:
 
 ```rust
-let cp = Carvepath::new(CARVEPATH_DIR); // Carvepath's installed folder, set at build time
+// Finds Carvepath in the plugins folder granted to the add-on as `plugins` (see below);
+// a folder named at build time ("" for none) wins.
+let cp = Carvepath::locate(&mut host, "my-addon", option_env!("CARVEPATH_DIR").unwrap_or(""))?;
 let requests = vec![Request::new("profile", "MY_Outlines", json!({
     "name": "Door Profile", "depth": 19.0, "side": "outside", "tool_diameter": 6.35,
 }))];
@@ -35,8 +37,16 @@ chamfer), `curve_picks` for lines (fluting, quick-engrave), by the ids the drawi
 ## What SolidCraft allows
 
 - `plugin.run` takes an installed plugin only by its folder's full path, and no command a plugin
-  may run reports it, so the add-on is told it when it is built. SolidCraft issue #29840 asks for
-  a way to run a plugin by its id.
+  may run reports it. So the add-on's manifest asks for a read-only folder named `plugins`:
+
+  ```json
+  "permissions": {"command_groups": ["plugin"], "files": [{"name": "plugins", "read": true, "write": false}]}
+  ```
+
+  When the add-on is installed, the user grants it SolidCraft's plugins folder (on a Mac,
+  `~/Library/Application Support/SolidCraft/plugins`), and `Carvepath::locate` reads that
+  folder's path from `plugin.grants`. Nothing in the folder is read. SolidCraft issue #29840 asks
+  for a way to run a plugin by its id, which would make this unnecessary.
 - Any host command that fails ends the add-on's whole run and undoes it, so everything that
   could fail is checked first: Carvepath installed, every form found, the 256-command budget.
 - A plugin run from another plugin reaches no folder, and SolidCraft fills the fields a caller
