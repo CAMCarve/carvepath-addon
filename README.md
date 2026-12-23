@@ -1,5 +1,9 @@
 # carvepath-addon
 
+> **Deprecated**, with Carvepath. CNC routing for SolidCraft has moved to **Routing**, a specialty
+> tab built into SolidCraft. Plugins now make their toolpaths with its own `routing.*` commands,
+> so no add-on is needed. See [Routing's README](https://github.com/CAMCarve/routing#install) to install it. No new versions will follow 0.6.2.
+
 For [SolidCraft](https://github.com/tangency-labs/solidcraft) plugins that make
 [Carvepath](https://github.com/CAMCarve/Carvepath) toolpaths. An add-on draws its sketches, then
 runs Carvepath's toolpath forms from inside its own run, as each form's OK would. Each toolpath is
